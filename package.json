@@ -1,0 +1,64 @@
+{
+  "name": "dsh-search-plus",
+  "version": "0.2.2",
+  "description": "DSH 跨会话全文搜索浮窗：Ctrl+F 搜全部历史对话，任意中文子串命中，点结果定位到那句话。索引逐帧让出不卡宿主（fork: pcysanji/dsh-search-plus + zyl33687 定位重写）。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek-harness-plugin",
+    "search",
+    "full-text-search",
+    "session-search",
+    "cordis-plugin"
+  ],
+  "license": "MIT",
+  "author": "Changye Pan <pcysanji@163.com>",
+  "contributors": [
+    "zyl33687",
+    "maliyang"
+  ],
+  "homepage": "https://github.com/hentai-joshu/dsh-session-finder#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hentai-joshu/dsh-session-finder.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hentai-joshu/dsh-session-finder/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "README.upstream.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs/screenshot-light.png",
+    "docs/screenshot-dark.png"
+  ],
+  "engines": {
+    "dsh": ">=0.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
