@@ -25,7 +25,7 @@ DSH 内置的 SQLite FTS5 对中文不友好：
 本插件不用分词索引，而是自建「正文语料 + 偏移表」（`corpus.bin` / `docs.jsonl` / `state.json`），
 查询时做**字节级子串扫描**。代价是每次全量扫一遍，收益是中文任意子串都能命中。
 
-实测本机 347 个会话（79 主会话 + 268 子智能体）、15.8 MB 语料：单次查询 **30 ms** 上下。
+上游作者实测本机 347 个会话（79 主会话 + 268 子智能体）、15.8 MB 语料：单次查询 **30 ms** 上下。
 
 ---
 
@@ -180,7 +180,7 @@ Windows 桌面版的 `dsh` 通常不在 PATH 里，用完整路径：
 ## 兼容性
 
 - 开发与实测环境：**DSH 0.2.0-rc.2**，Windows 桌面版，Node 24
-- 本仓库补丁在 macOS 15.8 / DSH 0.2.2-rc.5 / Node 25 上实测：155 个会话建库正常，五套测试全过
+- 本仓库补丁在 macOS 15.8 / DSH 0.2.2-rc.5（Node 24.21）上实测：155 个会话建库正常，五套测试全过（测试跑在 Node 25.9）
 - 依赖的 DOM 契约：`[data-conversation-scroll]`、`[data-conversation-session]`、
   `[data-chat-flow-kind]`、`[data-chat-turn]`、`[data-turn-process-hidden]`
 - 依赖的宿主服务：`ctx.webServer.register`、`ctx.sessions.binding(id).session.loadThrough(seq)`、
