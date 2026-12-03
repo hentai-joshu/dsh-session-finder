@@ -124,6 +124,12 @@ macOS，155 个会话 / 311 MB 日志，同一份快照交错跑三轮，5 ms �
 dsh plugin --profile <你的 profile> add git+https://github.com/hentai-joshu/dsh-session-finder.git
 ```
 
+国内网络也可以从 Gitee 镜像装（内容与 GitHub 同步）：
+
+```sh
+dsh plugin --profile <你的 profile> add git+https://gitee.com/mly0213/dsh-session-finder.git
+```
+
 Windows 桌面版的 `dsh` 通常不在 PATH 里，用完整路径：
 
 ```powershell
