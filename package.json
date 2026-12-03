@@ -1,21 +1,22 @@
 {
   "name": "dsh-search-plus",
-  "version": "0.2.2",
-  "description": "DSH 跨会话全文搜索浮窗：Ctrl+F 搜全部历史对话，任意中文子串命中，点结果定位到那句话。索引逐帧让出不卡宿主（fork: pcysanji/dsh-search-plus + zyl33687 定位重写）。",
+  "version": "1.0.1+maliyang.1",
+  "description": "DSH 会话全文搜索浮窗：Ctrl+F 搜遍本机全部历史会话，中文任意子串命中，点结果定位并高亮到那句话。索引逐帧让出不卡宿主（fork: zyl33687/dsh-session-finder）。Full-text cross-session search overlay for DeepSeek Harness.",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
     "deepseek-harness-plugin",
-    "search",
-    "full-text-search",
     "session-search",
+    "full-text-search",
+    "search",
+    "chinese-search",
     "cordis-plugin"
   ],
   "license": "MIT",
   "author": "Changye Pan <pcysanji@163.com>",
   "contributors": [
     "zyl33687",
-    "maliyang"
+    "maliyang (indexing performance: per-frame yield while decompressing)"
   ],
   "homepage": "https://github.com/hentai-joshu/dsh-session-finder#readme",
   "repository": {
@@ -27,6 +28,9 @@
   },
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node test/extract.test.mjs && node test/locate.test.mjs && node test/toast.test.mjs && node test/prune.test.mjs && node test/settle.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

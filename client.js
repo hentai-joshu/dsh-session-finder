@@ -21,7 +21,22 @@ window.__ModuleLoader__.load({
     const SLOT_ID = 'dsh-search-plus';
     const STYLE_ID = 'dsh-search-plus-style';
     const API = '/api/dsh-search-plus';
+    /**
+     * 诊断采样开关（默认关）。
+     * 需要排查定位问题时在控制台执行：
+     *   localStorage['dsh-session-search:trace'] = '1'
+     * 之后每次定位会在 diag.log 里落一条 locate-trace。
+     */
+    const TRACE_ENABLED = (() => {
+      try {
+        return localStorage.getItem('dsh-session-search:trace') === '1';
+      } catch {
+        return false;
+      }
+    })();
     const DEBOUNCE_MS = 180;
+    /** 每个会话组默认露出几条（搜索是搜全的，这只是展示折叠，像微信长消息） */
+    const GROUP_PAGE_SIZE = 6;
 
     /** 把失败原因写到宿主的 diag.log，省得来回问「控制台里是什么」。 */
     function reportDiag(payload) {
@@ -61,6 +76,9 @@ window.__ModuleLoader__.load({
       clear: '清空',
       pressKey: '按下组合键…',
       shortcutTip: '点击可改快捷键',
+      subagent: '子智能体',
+      more: '展开其余',
+      collapse: '收起',
     };
 
     const TIME_PRESETS = [
@@ -132,18 +150,47 @@ window.__ModuleLoader__.load({
   border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-fill-l1);
 }
 .sss-dates input:focus{outline:none;border-color:var(--dsw-alias-brand-primary)}
+/* 两个正交维度的开关：子智能体 / 思考 */
+.sss-toggle{
+  display:inline-flex;align-items:center;gap:5px;height:27px;padding:0 10px;border-radius:7px;
+  font:inherit;font-size:12px;cursor:pointer;
+  border:1px dashed var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-secondary);
+}
+.sss-toggle:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2))}
+.sss-toggle[aria-pressed="true"]{
+  border-style:solid;border-color:var(--dsw-alias-brand-primary);
+  background:color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  color:var(--dsw-alias-label-primary);font-weight:500;
+}
+.sss-toggle .sss-dot{width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.35}
+.sss-toggle[aria-pressed="true"] .sss-dot{opacity:1}
+/* 结果行上的来源/内容标记 */
+.sss-kind{
+  display:inline-block;padding:0 5px;border-radius:4px;font-size:11px;line-height:16px;
+  border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);
+}
+.sss-kind.is-user{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent)}
+.sss-kind.is-sub{color:var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary));border-style:dashed}
 .sss-scroll{overflow:auto;padding:6px 8px 10px}
 .sss-group{padding:9px 8px 6px;margin-top:5px;display:flex;gap:8px;align-items:baseline;
   position:sticky;top:0;z-index:1;background:var(--dsw-alias-bg-overlay);
   border-bottom:1px solid var(--dsw-alias-border-l1)}
 .sss-group:first-of-type{margin-top:0}
 .sss-group b{font-weight:600;color:var(--dsw-alias-label-primary);font-size:12.5px;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%}
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%;display:flex;align-items:baseline;gap:2px}
+/* 子智能体分组：父会话 / 子智能体名 */
+.sss-parent{font-weight:500;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sss-sep{color:var(--dsw-alias-label-tertiary);font-weight:400}
 .sss-ws{flex:0 1 auto;font-size:11px;color:var(--dsw-alias-label-tertiary);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:24%}
 .sss-count{margin-left:auto;flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);
   font-variant-numeric:tabular-nums}
 .sss-items{margin:2px 0 4px 10px;padding-left:10px;border-left:1px solid var(--dsw-alias-border-l1)}
+.sss-more{
+  display:block;width:calc(100% - 20px);margin:0 0 8px 20px;padding:5px 0;border:0;border-radius:7px;
+  background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;cursor:pointer;text-align:center;
+}
+.sss-more:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .sss-row{
   display:block;width:100%;text-align:left;border:0;background:transparent;border-radius:9px;
   padding:7px 9px;font:inherit;color:inherit;cursor:pointer;
@@ -151,10 +198,13 @@ window.__ModuleLoader__.load({
 .sss-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .sss-row[data-active="true"]{background:var(--dsw-alias-interactive-bg-active)}
 .sss-line{display:flex;gap:8px;align-items:center;color:var(--dsw-alias-label-tertiary);font-size:11px}
-.sss-tag{flex:0 0 96px;width:96px;box-sizing:border-box;padding:0 4px;border-radius:4px;
+.sss-tag{flex:0 0 auto;box-sizing:border-box;padding:0 6px;border-radius:4px;min-width:36px;
   font-size:10.5px;line-height:16px;font-weight:600;text-align:center;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   background:var(--dsw-alias-fill-l2);color:var(--dsw-alias-label-secondary)}
+/* 结果行上的会话标题：比角色标签长，超出省略 */
+.sss-hit-title{flex:0 1 auto;min-width:0;max-width:38ch;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-secondary)}
 .sss-tag[data-kind="user"]{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 16%,transparent);
   color:var(--dsw-alias-brand-primary)}
 .sss-tag[data-kind="assistant"]{--sss-mc:var(--dsw-static-violet-600);
@@ -215,6 +265,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       scope: 'all',
       hits: [],
       total: 0,
+      /** 真实命中总数（可能大于返回的 total，用于提示被截断） */
+      matched: 0,
       took: 0,
       loading: false,
       building: false,
@@ -225,6 +277,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       since: 'all',
       /** 工作区过滤：归一化后的 cwd，空串=全部 */
       cwd: '',
+      /** 维度 A：是否把子智能体的会话也纳入（默认不纳入） */
+      subagent: false,
       recentSessions: [],
       workspaces: [],
       recentQueries: [],
@@ -237,6 +291,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       capturing: false,
       /** 建索引结束时 +1，用来触发一次重搜 */
       refresh: 0,
+      /** 哪些会话组被展开了（键是 sessionId）——只影响展示，不影响搜索 */
+      expandedGroups: {},
     }
 
     const listeners = new Set()
@@ -372,8 +428,15 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       return list
     }
 
-    async function search(query, scope, filters) {
-      const params = new URLSearchParams({ q: query, limit: '60' })
+    /**
+     * 内容块固定为 user + reply（思考与其余注入都在索引侧的黑名单里），
+     * `layers.subagent` 决定层级是「只看主会话」还是「主会话 + 子智能体」。
+     */
+    async function search(query, scope, filters, layers) {
+      const params = new URLSearchParams({ q: query, limit: '500' })
+      const wantSub = !!(layers && layers.subagent)
+      params.set('scope', wantSub || scope === 'this' ? 'all' : 'main')
+      params.set('blocks', 'user,reply')
       if (scope === 'title') {
         params.set('mode', 'title')
       } else if (scope === 'this') {
@@ -450,6 +513,28 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
     }
 
     /**
+     * 子智能体命中：**只跳到它的父会话**，并告诉用户是哪个子智能体。
+     *
+     * DSH 不允许从外部打开子会话——`openSession({ parentSessionId, childSessionId, mode })`
+     * 调下去不报错，但只给一个只读壳（「此子智能体暂时只读 · 父会话当前不在线」）。
+     * 与其把用户扔进一个像"新建会话"的空页面，不如老实跳到父会话，
+     * 并把他要看的子智能体名字报出来，方便去顶部「N 个子智能体」菜单里点。
+     */
+    async function openSubagent(hit) {
+      const parentId = canonical(hit.parent)
+      const parentOpen = await navigateTo({ ...hit, sub: false, sessionId: parentId, seq: 0, type: 'title' })
+      if (!parentOpen.ok) {
+        reportDiag({ stage: 'sub-parent-failed', reason: parentOpen.reason, sessionId: hit.sessionId })
+        return { ok: false, reason: `父会话打不开：${parentOpen.reason}` }
+      }
+      const parentReady = await waitForSession(parentId, 8000)
+      reportDiag({ stage: 'sub-parent-jump', sessionId: hit.sessionId, parentReady })
+      if (!parentReady) return { ok: false, reason: '父会话没能显示出来' }
+      return { ok: true, parentOnly: true }
+    }
+
+
+    /**
      * 切到某条命中所在的会话。
      *
      * 跨工作区必须单独处理：uiWorkspace.openSession 走 sessions.retain，
@@ -463,13 +548,14 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       if (!ui || typeof ui.openSession !== 'function') {
         return { ok: false, reason: '找不到 uiWorkspace 服务' }
       }
-      // 客户端认带前缀的 id，但不同版本可能只认裸 uuid，两种都试
+      // 客户端认带前缀的 id，但不同版本可能只认裸 uuid，两种都试。
+      // 子会话不从这里走——它的打开方式见 openSubagent（只跳父会话）。
       const targets = [...new Set([canonical(hit.sessionId), String(hit.sessionId)])].filter(Boolean)
       let first = ''
       for (const target of targets) {
         try {
           ui.openSession(target)
-          reportDiag({ stage: 'open-ok', sessionId: target })
+          reportDiag({ stage: 'open-ok', sessionId: hit.sessionId, viaAddress: typeof target !== 'string' })
           return { ok: true }
         } catch (error) {
           if (!first) first = error && error.message ? error.message : String(error)
@@ -487,7 +573,7 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         for (const target of targets) {
           try {
             ui.openSession(target)
-            reportDiag({ stage: 'open-ok-after-refresh', sessionId: target })
+            reportDiag({ stage: 'open-ok-after-refresh', sessionId: hit.sessionId })
             return { ok: true }
           } catch (error) {
             if (!first) first = error && error.message ? error.message : String(error)
@@ -513,7 +599,7 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       for (const target of targets) {
         try {
           ui.openSession(target)
-          reportDiag({ stage: 'open-ok-after-connect', sessionId: target })
+          reportDiag({ stage: 'open-ok-after-connect', sessionId: hit.sessionId })
           return { ok: true, switchedWorkspace: true }
         } catch (error) {
           if (!first) first = error && error.message ? error.message : String(error)
@@ -522,19 +608,23 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       reportDiag({
         stage: 'open-failed-after-connect',
         reason: first,
-        sessionId: targets[0],
+        sessionId: canonical(hit.sessionId),
         workspaceId: workspace.workspaceId,
       })
       return { ok: false, reason: first }
     }
 
-    /** 等对话区真的换成目标会话（切工作区会有几秒延迟）。 */
-    function waitForSession(sessionId, timeoutMs) {
+    /**
+     * 等对话区真的换成目标会话（切工作区会有几秒延迟）。
+     * 子智能体按地址打开时，对话区可能显示**父会话**、子会话嵌在里面，
+     * 所以允许一组可接受的 id。
+     */
+    function waitForSession(sessionId, timeoutMs, accepted) {
       return new Promise((resolve) => {
         const started = Date.now()
-        const want = canonical(sessionId)
+        const want = new Set([canonical(sessionId), ...(accepted || []).map(canonical)].filter(Boolean))
         const tick = () => {
-          if (canonical(visibleSessionId()) === want) return resolve(true)
+          if (want.has(canonical(visibleSessionId()))) return resolve(true)
           if (Date.now() - started > timeoutMs) return resolve(false)
           window.setTimeout(tick, 120)
         }
@@ -549,14 +639,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
     const HIGHLIGHT = 'sss-hit'
     const HIGHLIGHT_ALL = 'sss-hit-all'
     const locateJobs = new Map()
-
-    function toast(text) {
-      const el = document.createElement('div')
-      el.className = 'sss-toast'
-      el.textContent = text
-      document.body.appendChild(el)
-      window.setTimeout(() => el.remove(), 2800)
-    }
+    /** 定位收尾后"盯着目标别被挤走"的定时器，同一时刻只留一个 */
+    let settleTimer = null
 
     function ensureHighlightStyle() {
       if (document.getElementById('sss-highlight-style')) return
@@ -565,7 +649,35 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       style.textContent =
         // 全部命中：淡黄；点中的那一处：实心琥珀 + 深色字，保证两种主题下都读得清
         `::highlight(${HIGHLIGHT_ALL}){background-color:rgba(255,196,0,.28)}` +
-        `::highlight(${HIGHLIGHT}){background-color:rgba(255,152,0,.88);color:#1f1500}` +
+        `::highlight(${HIGHLIGHT}){background-color:rgba(255,152,0,.88);color:#1f1500}`
+      document.head.appendChild(style)
+    }
+
+    /**
+     * 提示条。
+     *
+     * 样式必须自己保证已注入——子智能体命中只跳父会话、不会走定位，
+     * 定位那套 `ensureHighlightStyle()` 就不会执行；以前 toast 的样式写在那里，
+     * 结果 div 是个无样式的行内元素，被塞到 `<body>` 末尾、视口外，等于看不见。
+     */
+    function toast(text) {
+      ensureStyle()
+      ensureToastStyle()
+      const el = document.createElement('div')
+      el.className = 'sss-toast'
+      el.textContent = text
+      document.body.appendChild(el)
+      // 长提示（比如"子智能体打不开"）多给点时间读
+      window.setTimeout(() => el.remove(), String(text).length > 22 ? 5000 : 2800)
+    }
+
+    const TOAST_STYLE_ID = 'sss-toast-style'
+
+    function ensureToastStyle() {
+      if (document.getElementById(TOAST_STYLE_ID)) return
+      const style = document.createElement('style')
+      style.id = TOAST_STYLE_ID
+      style.textContent =
         '.sss-toast{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:2147483000;' +
         'max-width:min(560px,calc(100vw - 48px));text-align:center;' +
         'background:var(--dsw-alias-bg-overlay,#1c1c1e);color:var(--dsw-alias-label-primary,#f5f5f7);' +
@@ -648,6 +760,12 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       tool: ['tool-call'],
     }
 
+    /**
+     * 模糊匹配的最低分（score = 2 + Dice × 8，所以 5 ≈ Dice 0.375）。
+     * 实测噪声样本是 2.49（Dice 0.06），靠这个阈值挡掉"撞了个字就认成命中"。
+     */
+    const MIN_FUZZY = 5
+
     /** 两段扁平串的相似度（Dice 系数 / bigram 重合率），用于处理渲染造成的字符差异。 */
     function dice(a, b) {
       if (!a || !b) return 0
@@ -720,6 +838,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         if (!best || score > best.score) best = { start: at, end: at + query.length, score, exact: false }
         at = haystack.flat.indexOf(query, at + query.length)
       }
+      // 相似度太低的基本是噪声（实测 2.49 ≈ Dice 0.06，纯属撞字），宁可判为没找到
+      if (!best || best.score < MIN_FUZZY) return null
       return best
     }
 
@@ -789,25 +909,17 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
      *
      * 之前跳错就是因为兜底退化成「所有消息里第一个包含关键词的」。
      */
-    function locateIn(scrollport, job, turn, radius) {
+    function locateIn(scrollport, job, turn) {
       const all = Array.from(scrollport.querySelectorAll('[data-chat-flow-kind]'))
       if (!all.length) return { state: 'empty' }
 
-      const near = Number.isFinite(radius) ? Math.max(0, radius) : 0
       let pool = all
-      let inTurn = false
       if (turn != null) {
-        const want = Number(turn.turn)
-        pool = all.filter((el) => {
-          const value = Number(el.getAttribute('data-chat-turn'))
-          return Number.isFinite(value) && Math.abs(value - want) <= near
-        })
+        pool = all.filter((el) => Number(el.getAttribute('data-chat-turn')) === Number(turn.turn))
         if (!pool.length) return { state: 'turn-missing', turn: turn.turn }
-        inTurn = near === 0
       }
 
       const wantKind = KIND_FOR_TYPE[job.type] || []
-      const target = turn != null ? Number(turn.turn) : null
       let best = null
       let candidates = 0
       for (const item of pool) {
@@ -818,24 +930,18 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         if (!found) continue
         candidates += 1
         const kindOk = wantKind.length === 0 || wantKind.includes(kind)
-        const value = Number(item.getAttribute('data-chat-turn'))
-        const distance = target != null && Number.isFinite(value) ? Math.abs(value - target) : 0
-        // 同轮优先；邻近轮打折，避免扩圈时抢走同轮的正确答案
-        const score = found.score * (kindOk ? 100 : 1) * (distance === 0 ? 1 : 0.4)
-        if (!best || score > best.score) best = { haystack, found, kind, score, item, distance }
+        const score = found.score * (kindOk ? 100 : 1)
+        if (!best || score > best.score) best = { haystack, found, kind, score, item }
       }
 
       if (!best) {
-        if (inTurn) return { state: 'turn-text-missing', element: pool[0], turn: turn.turn }
+        // 轮在 DOM 里，但这一段文本不存在 → 折叠了，交给上层尝试展开
+        if (turn != null) return { state: 'turn-text-missing', element: pool[0], turn: turn.turn }
         return { state: 'not-found' }
       }
 
       const range = rangeAt(best.haystack, best.found.start, best.found.end)
       if (!range) return { state: 'not-found' }
-
-      // 扩圈到邻近轮次时，只认「精确窗口」或「本屏仅此一处」，否则不跳
-      const safe = best.distance === 0 || best.found.exact || candidates === 1
-      if (!safe) return { state: 'ambiguous', element: best.item, turn: turn ? turn.turn : 0 }
 
       return {
         state: 'ok',
@@ -844,10 +950,203 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         kind: best.kind,
         window: best.found.score,
         exact: best.found.exact,
-        distance: best.distance,
-        inTurn,
+        inTurn: turn != null,
         candidates,
       }
+    }
+
+    /**
+     * 点开**单条消息内部**的折叠开关。思考块（reasoning）就在回复同一条消息里，
+     * 但默认收起——不展开的话虽然能匹配到文本，Range 的盒子尺寸却是 0，高亮看不见。
+     */
+    function expandInItem(item) {
+      let clicked = 0
+      try {
+        const toggles = item.querySelectorAll('[aria-expanded="false"], details:not([open]) > summary')
+        for (const toggle of toggles) {
+          if (clicked >= 4) break
+          try {
+            toggle.click()
+            clicked += 1
+          } catch {
+            /* 点不动就跳过 */
+          }
+        }
+      } catch {
+        /* 展开失败按没展开处理 */
+      }
+      return clicked
+    }
+
+    /**
+     * 展开 DSH 的「过程区」折叠块。
+     *
+     * DSH 的 `useSearchableHidden` 是这样实现的：
+     *   - 折叠时给节点设 `hidden="until-found"`；
+     *   - `addEventListener('beforematch')` → `reveal()` → `setOpen(true)`。
+     *
+     * 关键：`beforematch` 只有浏览器**自己**在页内查找/锚点跳转命中时才派发。
+     * 合成事件不可靠（实测没让内容真正展开），所以第一选择是
+     * **让浏览器自己去"查找"这段文字**——`hidden="until-found"` 本就是为这个设计的，
+     * 这条路径是可信事件，DSH 的 reveal 一定会被调用。
+     *
+     * @param {Element} item - 命中所在的消息节点。
+     * @param {boolean} hard - 第二遍仍没展开时直接摘掉 hidden 属性兜底。
+     * @param {string} needle - 用来触发浏览器查找的文字（取命中的 anchor）。
+     * @returns {{touched: number, found: boolean}}
+     */
+    function revealHiddenContent(item, hard, needle) {
+      const HIDDEN_SELECTOR = '[hidden="until-found"], [data-turn-process-hidden="true"]'
+
+      // 1) 走浏览器原生查找：唯一能可靠触发 hidden="until-found" 展开的路径。
+      //    先用长 anchor（大概率唯一），不行再退回关键词。
+      let found = false
+      try {
+        const needles = (Array.isArray(needle) ? needle : [needle])
+          .map((item) => String(item || '').replace(/\s+/g, ' ').trim())
+          .filter((item) => item.length >= 2)
+        for (const text of needles) {
+          if (typeof window.find !== 'function') break
+          if (window.find(text, false, false, true, false, false, false) === true) {
+            found = true
+            break
+          }
+        }
+        const selection = window.getSelection && window.getSelection()
+        if (selection) selection.removeAllRanges()
+      } catch {
+        found = false
+      }
+
+      const nodes = []
+      try {
+        // 自己 + 祖先：DSH 把 hidden 挂在被折叠的那个节点上
+        if (item.matches && item.matches(HIDDEN_SELECTOR)) nodes.push(item)
+        if (item.closest) {
+          const ancestor = item.closest(HIDDEN_SELECTOR)
+          if (ancestor && !nodes.includes(ancestor)) nodes.push(ancestor)
+        }
+        // 后代：命中的文字可能在一个更内层的折叠块里
+        for (const node of item.querySelectorAll(HIDDEN_SELECTOR)) {
+          if (!nodes.includes(node)) nodes.push(node)
+        }
+      } catch {
+        /* 收集失败就按没有处理 */
+      }
+
+      let touched = 0
+      for (const node of nodes) {
+        if (touched >= 8) break
+        try {
+          // 2) 补一刀合成事件（某些结构下也会被采纳）
+          node.dispatchEvent(new Event('beforematch'))
+        } catch {
+          /* 忽略 */
+        }
+        try {
+          node.scrollIntoView({ block: 'center' })
+        } catch {
+          /* 忽略 */
+        }
+        if (hard) {
+          try {
+            node.removeAttribute('hidden')
+          } catch {
+            /* 忽略 */
+          }
+        }
+        touched += 1
+      }
+      return { touched, found }
+    }
+
+    /** 命中所在节点是否被 DSH 的「过程区」折叠包着（`hidden="until-found"`）。 */
+    function isCollapsedTarget(item) {
+      try {
+        return !!(item && item.closest && item.closest('[hidden="until-found"], [data-turn-process-hidden="true"]'))
+      } catch {
+        return false
+      }
+    }
+
+    /**
+     * 命中处的文本是否**真能看见**。
+     *
+     * 两道判断，缺一不可：
+     *   1. `caretPositionFromPoint` 落在命中文本里——折叠/被遮挡的内容拿不到 caret；
+     *   2. 退化的 `elementFromPoint`，且**只认文字自己的元素或其后代**
+     *      （以前用 `hit.contains(host)`，折叠内容露出祖先元素就会被误判成"可见"）。
+     */
+    function isRangeVisible(scrollport, range) {
+      try {
+        const box = scrollport.getBoundingClientRect()
+        const rect = range.getBoundingClientRect()
+        if (!rect || (!rect.width && !rect.height)) return false
+        if (rect.bottom < box.top + 2 || rect.top > box.bottom - 2) return false
+        if (rect.right < box.left + 2 || rect.left > box.right - 2) return false
+        const cx = Math.min(Math.max(rect.left + rect.width / 2, box.left + 2), box.right - 2)
+        const cy = Math.min(Math.max(rect.top + rect.height / 2, box.top + 2), box.bottom - 2)
+
+        const caret = typeof document.caretPositionFromPoint === 'function' ? document.caretPositionFromPoint(cx, cy) : null
+        if (caret && caret.offsetNode && caret.offsetNode.nodeType === 3) {
+          const probe = document.createRange()
+          try {
+            probe.setStart(caret.offsetNode, Math.min(caret.offset, caret.offsetNode.nodeValue.length))
+            probe.collapse(true)
+            return (
+              range.compareBoundaryPoints(Range.START_TO_START, probe) <= 0 &&
+              range.compareBoundaryPoints(Range.END_TO_END, probe) >= 0
+            )
+          } catch {
+            /* 落到下面的 elementFromPoint */
+          }
+        }
+
+        const hit = document.elementFromPoint(cx, cy)
+        if (!hit) return false
+        const host = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement
+        if (!host) return false
+        // 只认文字自己的元素或其后代；`hit.contains(host)` 会放过"露出祖先"的折叠内容
+        return hit === host || host.contains(hit)
+      } catch {
+        return false
+      }
+    }
+
+    /**
+     * 尝试把某一轮里折叠着的区域点开。
+     *
+     * 只点语义上就是「折叠开关」的东西：`[aria-expanded="false"]` 和
+     * `details:not([open]) > summary`——它们只会展开，不会误触别的动作。
+     * 最多点 4 个，点完由调用方等几帧重新匹配。
+     */
+    function expandInTurn(item, turn) {
+      let clicked = 0
+      try {
+        const root = item.closest('[data-conversation-scroll]') || document
+        const items = Array.from(root.querySelectorAll('[data-chat-flow-kind]')).filter(
+          (el) => Number(el.getAttribute('data-chat-turn')) === Number(turn),
+        )
+        const seen = new Set()
+        for (const el of items) {
+          const toggles = el.querySelectorAll('[aria-expanded="false"], details:not([open]) > summary')
+          for (const toggle of toggles) {
+            if (clicked >= 4) break
+            if (seen.has(toggle)) continue
+            seen.add(toggle)
+            try {
+              toggle.click()
+              clicked += 1
+            } catch {
+              /* 点不动就跳过 */
+            }
+          }
+          if (clicked >= 4) break
+        }
+      } catch {
+        /* 展开失败按没展开处理 */
+      }
+      return clicked
     }
 
     /**
@@ -933,8 +1232,16 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       ensureHighlightStyle()
       const prev = locateJobs.get(job.sessionId)
       if (prev) window.clearInterval(prev)
+      // 新的一次定位要接管：停掉上一轮"盯着别被挤走"的定时器，别互相打架
+      if (settleTimer) {
+        window.clearInterval(settleTimer)
+        settleTimer = null
+      }
 
       const sessionKey = canonical(job.sessionId)
+      // 子智能体按地址打开时，对话区可能显示父会话——两者都视为"到地方了"
+      const acceptedShown = new Set([sessionKey])
+      if (job.parent) acceptedShown.add(canonical(job.parent))
       const hasSeq = Number(job.seq) > 0
       const startedAt = Date.now()
 
@@ -946,6 +1253,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       let loadOk = false
       let binding = null
       let turn = null
+      let expandTried = false
+      let revealStage = 0
       let lastHeight = 0
       let sameHeight = 0
       let nudged = false
@@ -1028,27 +1337,186 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         })()
       }
 
-      /** 把命中滚到视口中间；滚动后复核，跑偏就纠正（最多 10 次）。 */
-      const reveal = (scrollport, range) => {
-        let attempt = 0
-        const place = () => {
-          const rect = range.getBoundingClientRect()
-          const box = scrollport.getBoundingClientRect()
-          if (!rect || (!rect.height && !rect.width)) return false
-          if (rect.top >= box.top - 2 && rect.bottom <= box.bottom + 2) return true
-          const delta = rect.top + rect.height / 2 - (box.top + box.height / 2)
-          scrollport.scrollTop = Math.max(0, scrollport.scrollTop + delta)
-          return false
+      /**
+       * 定位过程的时间线尾巴：谁在滚、滚了多少、什么时候。
+       *
+       * 只用于诊断。装一个 scroll 监听 + MutationObserver，
+       * 把我们自己写 scrollTop 的次数记成 `self`，剩下的就是"外面"滚的。
+       * 收尾后 8 秒把整条时间线打成一条 locate-trace 写到 diag.log。
+       */
+      const traceRef = {
+        events: [],
+        startedAt: Date.now(),
+        pendingSelf: 0,
+        mutations: 0,
+        range: null,
+        lastSelfAt: 0,
+        lastTop: null,
+        // 用户自己滚走了就别再把他拽回来
+        userScrolled: false,
+      }
+
+      const setScroll = (scrollport, value) => {
+        traceRef.pendingSelf += 1
+        traceRef.lastSelfAt = Date.now()
+        traceRef.events.push({ dt: Date.now() - traceRef.startedAt, top: Math.round(value), self: 1 })
+        scrollport.scrollTop = Math.max(0, value)
+      }
+
+      /** 把 range 滚到视口中间；返回它是否已经在视野里。 */
+      const placeInView = (scrollport, range) => {
+        const rect = range.getBoundingClientRect()
+        const box = scrollport.getBoundingClientRect()
+        if (!rect || (!rect.height && !rect.width)) return false
+        if (rect.top >= box.top - 2 && rect.bottom <= box.bottom + 2) return true
+        const delta = rect.top + rect.height / 2 - (box.top + box.height / 2)
+        setScroll(scrollport, scrollport.scrollTop + delta)
+        return false
+      }
+
+      /**
+       * 把命中滚到视口中间，并在随后几秒内**持续盯住**它。
+       *
+       * 两个坑，都是实测踩出来的：
+       *   1. 展开「过程区」会撑开布局，位置立刻失效；
+       *   2. React 重渲染会**换掉文字节点**，旧 Range 变成孤儿（rect 变 0），
+       *      此时既量不到位置、高亮也贴在已经不存在的节点上。
+       *
+       * 所以这里不是"滚一次就完"，而是：每 140ms 检查一次，
+       * 发现 Range 失效就重新定位并重涂色；发现偏离中线就纠正；
+       * 连续 8 次（约 1.1 秒）不用动手才算稳下来，最长跟 8.4 秒。
+       * 单次纠正幅度限制在半屏以内，避免一次把页面甩出视野。
+       */
+      /**
+       * 定位落地后的"跟着虚拟列表走"的校准循环。
+       *
+       * 根因（有实测证据）：DSH 的对话列表是 TanStack Virtual 虚拟滚动——
+       * 消息先按**估算高度**占位，滚到附近才真正渲染，再用 ResizeObserver
+       * 把真实高度回写。回写时上方块变高，目标元素的绝对位置就整体下移，
+       * 而这一版配置没有做 scrollTop 补偿。实测采样：
+       *
+       *   h   86832 → 88063   (+1231  上方从估算高度变成真实高度)
+       *   rT    323 →  1555   (+1232  目标跟着下移同样的量)
+       *   top  2987 →  2987   (       没有任何滚动)
+       *
+       * 所以在虚拟列表"量完"之前，任何一次定位都可能被后续测量结果推翻。
+       * 这里做的是：盯着 `scrollHeight` 是否还在变——
+       *   - 还在变（有新测量回写）→ 立刻把目标重新拉回中央；
+       *   - 连续 6 次（约 0.85 秒）不再变化且目标居中 → 收工；
+       *   - 最长盯 9 秒，覆盖懒加载与图片/代码块延迟测量的尾巴。
+       *
+       * 唯一会主动放弃的情况：用户自己动了滚轮/鼠标/键盘——那不是 bug，
+       * 是用户想去别处，跟他抢没有意义。
+       */
+      const reveal = (scrollport, initialRange) => {
+        let range = initialRange
+        traceRef.range = range
+        placeInView(scrollport, range)
+        if (settleTimer) window.clearInterval(settleTimer)
+
+        let attempts = 0
+        let corrected = 0
+        let repainted = 0
+        let lastHeight = scrollport.scrollHeight
+        // 必须盯满整个窗口，**不能因为"看起来稳定了"就提前收工**——
+        // 实测那次测量回写发生在第 3.6 秒，任何"稳定 0.5~1 秒就停"的判据都等不到它。
+        const WATCH_MS = 12000
+        const MAX_ATTEMPTS = Math.ceil(WATCH_MS / 140)
+
+        // 用户真的动手了（滚轮/拖拽/触摸/按键）才算放弃，不看 scrollTop 的差值——
+        // 虚拟列表的测量回写本身可能伴随 scroll 事件，那是别人的动作。
+        const onUserInput = () => {
+          traceRef.userScrolled = true
         }
-        if (place()) return
-        const verify = window.setInterval(() => {
-          attempt += 1
-          const ok = place()
-          if (ok || attempt >= 10) {
-            window.clearInterval(verify)
-            if (!ok) reportDiag({ stage: 'locate-drift', sessionId: job.sessionId, seq: job.seq || 0 })
+        const inputEvents = ['wheel', 'pointerdown', 'touchstart', 'keydown']
+        for (const name of inputEvents) {
+          scrollport.addEventListener(name, onUserInput, { passive: true, once: true })
+        }
+
+        const stop = () => {
+          window.clearInterval(timer)
+          settleTimer = null
+          for (const name of inputEvents) {
+            try {
+              scrollport.removeEventListener(name, onUserInput)
+            } catch {
+              /* 忽略 */
+            }
           }
-        }, 120)
+        }
+        const done = () => {
+          stop()
+          if (corrected > 0 || repainted > 0) {
+            reportDiag({
+              stage: 'locate-recenter',
+              sessionId: job.sessionId,
+              seq: job.seq || 0,
+              corrected,
+              repainted,
+              attempts,
+            })
+          }
+        }
+
+        const timer = window.setInterval(() => {
+          attempts += 1
+          try {
+            if (traceRef.userScrolled) return done()
+
+            let rect = range.getBoundingClientRect()
+            // Range 失效（DOM 被重建）：重新定位一次，连高亮一起重涂
+            if (!rect.width && !rect.height) {
+              const again = locateIn(scrollport, job, turn)
+              if (again.state === 'ok') {
+                range = again.range
+                traceRef.range = range
+                rect = range.getBoundingClientRect()
+                paint(scrollport, job.query, range)
+                repainted += 1
+              }
+            }
+            if (!rect.width && !rect.height) {
+              if (attempts >= MAX_ATTEMPTS) return done()
+              return
+            }
+
+            // 虚拟列表又回写了新高度：目标位置已经不可信，重新对齐
+            const height = scrollport.scrollHeight
+            const measured = height !== lastHeight
+            lastHeight = height
+
+            const box = scrollport.getBoundingClientRect()
+            const offset = rect.top + rect.height / 2 - (box.top + box.height / 2)
+            const visible = rect.top >= box.top + 8 && rect.bottom <= box.bottom - 8
+
+            if (measured || !visible || Math.abs(offset) > 24) {
+              // 半屏封顶：量到离谱的值时宁可多纠几次，也别一次甩飞
+              const limit = Math.max(box.height / 2, 1)
+              const delta = Math.max(Math.min(offset, limit), -limit)
+              if (Math.abs(delta) >= 1) {
+                traceRef.events.push({
+                  dt: Date.now() - traceRef.startedAt,
+                  tick: attempts,
+                  action: 'fix',
+                  offset: Math.round(offset),
+                  delta: Math.round(delta),
+                  rectTop: Math.round(rect.top),
+                  boxTop: Math.round(box.top),
+                  scrollH: Math.round(height),
+                  measured,
+                })
+                setScroll(scrollport, scrollport.scrollTop + delta)
+                corrected += 1
+              }
+            }
+
+            // 只有"用户接手"或"窗口到期"才退出，稳定不下来不算理由
+            if (attempts >= MAX_ATTEMPTS) return done()
+          } catch {
+            done()
+          }
+        }, 140)
+        settleTimer = timer
       }
 
       const tick = () => {
@@ -1058,7 +1526,8 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
 
         const scrollport = document.querySelector('[data-conversation-scroll]')
         const shown = canonical(currentSessionId())
-        if (!scrollport || (shown && shown !== sessionKey)) {
+        // 子智能体按地址打开时，对话区可能显示父会话，两者都接受
+        if (!scrollport || (shown && !acceptedShown.has(shown))) {
           if (ticks > 90) finish('session-not-shown', '已切换到该会话（内容还在加载）')
           return
         }
@@ -1068,44 +1537,125 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         }
         if (phase === 'loading') return
 
-        // 先只找目标轮；找不到再逐级扩到邻近 1 / 2 / 3 轮。
-        // 这样既能覆盖「这一轮被折叠成摘要」，也能覆盖「轮次映射偏了一位」。
-        const radius = ticks <= 6 ? 0 : ticks <= 12 ? 1 : ticks <= 20 ? 2 : 3
-        const found = locateIn(scrollport, job, turn, radius)
+        const found = locateIn(scrollport, job, turn)
 
         if (found.state === 'ok') {
+          // DSH 的「过程区」用 hidden="until-found" 折叠：文本在 DOM 里、能匹配到，
+          // 但不渲染。按属性直接判定最可靠，也避免拿它的占位盒子去滚屏。
+          const collapsedTarget = isCollapsedTarget(found.element)
+          if (collapsedTarget && revealStage < 2) {
+            revealStage += 1
+            const revealed = revealHiddenContent(found.element, revealStage >= 2, [job.anchor, job.query])
+            const toggles = expandInItem(found.element)
+            reportDiag({
+              stage: 'locate-reveal',
+              sessionId: job.sessionId,
+              seq: job.seq || 0,
+              block: job.block || '',
+              round: revealStage,
+              collapsed: true,
+              hidden: revealed.touched,
+              find: revealed.found,
+              toggles,
+            })
+            // 展开会重建 DOM：本轮不涂色，下一轮重新定位后再高亮
+            if (revealed.touched + toggles > 0 || revealed.found) return
+          }
           finished = true
           window.clearInterval(timer)
           locateJobs.delete(job.sessionId)
+          placeInView(scrollport, found.range)
           reveal(scrollport, found.range)
           const count = paint(scrollport, job.query, found.range)
+          // 收尾只看「是否仍处于折叠状态」——几何命中测试在这类结构上会误判，
+          // 实测出现过 beforematch 已展开、DOM 属性已消失，elementFromPoint 却仍说不可见。
+          const stillCollapsed = isCollapsedTarget(found.element)
+          const rect = found.range.getBoundingClientRect()
+          const box = scrollport.getBoundingClientRect()
           reportDiag({
             stage: 'locate-ok',
             sessionId: job.sessionId,
             seq: job.seq || 0,
             kind: found.kind,
+            block: job.block || '',
             window: found.window,
             exact: found.exact,
             candidates: found.candidates,
             marks: count,
-            radius,
-            distance: found.distance,
+            sessionHits: job.sessionHits || 0,
+            sessionOccurrences: job.sessionOccurrences || 0,
+            stillCollapsed,
+            rectH: Math.round(rect.height || 0),
+            inView: rect.top >= box.top - 2 && rect.bottom <= box.bottom + 2,
+            revealStage,
             turn: turn ? turn.turn : null,
             inTurn: found.inTurn,
             ms: Date.now() - startedAt,
           })
-          const where = found.distance > 0 ? `第 ${Number(turn.turn) + found.distance} 轮` : ''
-          if (count > 1) toast(`已定位到这一处 · 本页共 ${count} 处「${job.query}」，全部已高亮`)
-          else if (where) toast(`这一轮里没有渲染，已定位到相邻的${where}`)
-          else toast('已定位到命中的那句话')
-          return
-        }
-        if (found.state === 'ambiguous') {
-          // 扩圈后同时有多处候选：停在那一轮，让用户自己看，不乱跳
-          const rect = found.element.getBoundingClientRect()
-          const box = scrollport.getBoundingClientRect()
-          scrollport.scrollTop = Math.max(0, scrollport.scrollTop + rect.top - box.top - box.height / 2 + rect.height / 2)
-          finish('locate-ambiguous', `第 ${found.turn} 轮附近有多处「${job.query}」，无法确定是哪一处，已停在该轮`)
+          if (stillCollapsed) toast('已定位到这条命中，但它所在的「过程区」没能自动展开，点一下那一行的箭头即可看到')
+          else if (job.sessionOccurrences > 1) {
+            // 报「本会话」而不是「本页」：DOM 里的数量会随按需加载变化，
+            // 同一个词点两次数字都不一样，纯属误导。会话级总数来自这次搜索的结果，稳定。
+            const perMessage = job.sessionHits > 1 ? `（${job.sessionHits} 条消息）` : ''
+            toast(`已定位到这一处 · 本会话共 ${job.sessionOccurrences} 处「${job.query}」${perMessage}，已全部高亮`)
+          } else toast('已定位到命中的那句话')
+
+          // ---- 诊断（默认关闭，需要时再打开）----
+          // 打开方式：控制台执行
+          //   localStorage['dsh-session-search:trace'] = '1'
+          // 然后复现一次，12 秒后会在 diag.log 里落一条 locate-trace：
+          // 目标相对视口位置(rT)、内容总高(h)、滚动位置(top) 的逐帧采样。
+          if (TRACE_ENABLED) {
+            const observer =
+              typeof MutationObserver === 'function'
+                ? new MutationObserver(() => {
+                    traceRef.mutations += 1
+                  })
+                : null
+            if (observer) {
+              observer.observe(scrollport, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['hidden', 'style', 'class'],
+              })
+            }
+            const samples = []
+            const sampler = window.setInterval(() => {
+              try {
+                const live = traceRef.range || found.range
+                const r = live.getBoundingClientRect()
+                const box = scrollport.getBoundingClientRect()
+                samples.push({
+                  dt: Date.now() - traceRef.startedAt,
+                  rT: Math.round(r.top - box.top),
+                  h: Math.round(scrollport.scrollHeight),
+                  top: Math.round(scrollport.scrollTop),
+                })
+              } catch {
+                /* 采样失败就算了 */
+              }
+            }, 400)
+            window.setTimeout(() => {
+              try {
+                window.clearInterval(sampler)
+                if (observer) observer.disconnect()
+              } catch {
+                /* 忽略 */
+              }
+              reportDiag({
+                stage: 'locate-trace',
+                sessionId: job.sessionId,
+                seq: job.seq || 0,
+                scrollHeight: Math.round(scrollport.scrollHeight),
+                boxH: Math.round(scrollport.getBoundingClientRect().height),
+                mutations: traceRef.mutations,
+                scrollEvents: traceRef.events.filter((item) => item.top !== undefined).length,
+                events: traceRef.events.slice(0, 30),
+                samples,
+              })
+            }, 12000)
+          }
           return
         }
         if (found.state === 'turn-missing') {
@@ -1113,12 +1663,22 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
           return
         }
         if (found.state === 'turn-text-missing') {
-          if (ticks < 8) return
-          // 已经扩到邻近 3 轮仍然找不到这段文本：这一轮的内容在页面上被折叠了
+          // 先试着把这一轮里折叠的区域点开，点开了再重新匹配
+          if (!expandTried && ticks >= 3) {
+            expandTried = true
+            const toggles = expandInTurn(found.element, found.turn)
+            reportDiag({ stage: 'locate-expand', sessionId: job.sessionId, turn: found.turn, toggles })
+            if (toggles > 0) return
+          }
+          if (ticks < 16) return
+          // 展开也救不回来：停在这一轮，并把搜到的原文回显出来
           const rect = found.element.getBoundingClientRect()
           const box = scrollport.getBoundingClientRect()
           scrollport.scrollTop = Math.max(0, scrollport.scrollTop + rect.top - box.top - box.height / 2 + rect.height / 2)
-          finish('locate-turn-only', `已定位到第 ${found.turn} 轮；这段文字在页面上是折叠的（搜到的原文：${shortSnippet(job)}）`)
+          finish(
+            'locate-turn-only',
+            `已定位到第 ${found.turn} 轮；这段文字在页面上没有渲染出来（在折叠/过程区，展开该轮试试）· 原文：${shortSnippet(job)}`,
+          )
           return
         }
         if (found.state === 'empty') return
@@ -1206,17 +1766,25 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       return short || value
     }
 
+    /** 把片段里**所有**命中都涂上，而不是只涂第一处（一条消息常有 SJ01、SJ02 两处）。 */
     function highlight(text, query) {
       if (!query) return [text]
       const lower = text.toLowerCase()
       const needle = query.toLowerCase()
-      const at = lower.indexOf(needle)
-      if (at < 0) return [text]
-      return [
-        text.slice(0, at),
-        h('mark', { key: 'm' }, text.slice(at, at + query.length)),
-        text.slice(at + query.length),
-      ]
+      if (lower.indexOf(needle) < 0) return [text]
+      const parts = []
+      let from = 0
+      let at = lower.indexOf(needle)
+      let key = 0
+      while (at >= 0) {
+        if (at > from) parts.push(text.slice(from, at))
+        parts.push(h('mark', { key: `m${key}` }, text.slice(at, at + query.length)))
+        key += 1
+        from = at + query.length
+        at = lower.indexOf(needle, from)
+      }
+      if (from < text.length) parts.push(text.slice(from))
+      return parts
     }
 
     function timeLabel(ms) {
@@ -1291,19 +1859,24 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         if (!s.open) return
         const query = local.trim()
         if (!query) {
-          set({ hits: [], total: 0, took: 0, active: 0, error: null })
+          set({ hits: [], total: 0, matched: 0, took: 0, active: 0, error: null })
           return
         }
         let cancelled = false
         const timer = setTimeout(async () => {
           set({ loading: true, error: null })
           try {
-            const data = await search(query, s.scope, {
-              since: s.since,
-              from: s.from,
-              to: s.to,
-              cwd: s.cwd,
-            })
+            const data = await search(
+              query,
+              s.scope,
+              {
+                since: s.since,
+                from: s.from,
+                to: s.to,
+                cwd: s.cwd,
+              },
+              { subagent: s.subagent },
+            )
             if (cancelled) return
             if (data.building) {
               set({
@@ -1321,8 +1894,10 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
               building: false,
               hits: data.hits || [],
               total: data.total || 0,
+              matched: data.matched || data.total || 0,
               took: data.took || 0,
               active: 0,
+              expandedGroups: {},
               recentQueries: data.hits && data.hits.length ? rememberQuery(query) : readRecent(),
             })
           } catch (error) {
@@ -1333,7 +1908,7 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
           cancelled = true
           clearTimeout(timer)
         }
-      }, [local, s.open, s.scope, s.refresh, s.since, s.from, s.to, s.cwd])
+      }, [local, s.open, s.scope, s.refresh, s.since, s.from, s.to, s.cwd, s.subagent])
 
       // 建索引期间轮询进度
       React.useEffect(() => {
@@ -1358,7 +1933,16 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         const map = new Map()
         s.hits.forEach((hit, index) => {
           const key = hit.sessionId
-          if (!map.has(key)) map.set(key, { id: key, title: hit.title || '未命名会话', cwd: hit.cwd, items: [] })
+          if (!map.has(key)) {
+            map.set(key, {
+              id: key,
+              title: hit.title || '未命名会话',
+              parentTitle: hit.parentTitle || '',
+              sub: !!hit.sub,
+              cwd: hit.cwd,
+              items: [],
+            })
+          }
           map.get(key).items.push({ ...hit, index })
         })
         return [...map.values()]
@@ -1367,19 +1951,57 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
       const openHit = async (hit) => {
         if (!hit) return
         set({ open: false })
-        const result = await navigateTo(hit)
+
+        // 这个会话在这次搜索里到底有多少命中：条数 + 处数。
+        // 用它来报数，而不是数 DOM 里画了几处——DOM 是按需加载的，数出来每次都不同。
+        const rows = s.hits.filter((row) => row.sessionId === hit.sessionId)
+        const stats = {
+          sessionHits: rows.length,
+          sessionOccurrences: rows.reduce((sum, row) => sum + (Number(row.occurrences) || 1), 0),
+        }
+
+        // 已经站在这个会话里（典型：在子智能体里用「本会话」搜它自己）：
+        // 不用切会话，直接定位、高亮、展开。
+        const here = canonical(currentSessionId())
+        if (here && here === canonical(hit.sessionId)) {
+          reportDiag({ stage: 'already-there', sessionId: hit.sessionId, sub: !!hit.sub })
+          if (hit.type === 'title') {
+            revealBody()
+            return
+          }
+          startLocate({
+            sessionId: hit.sessionId,
+            seq: hit.seq,
+            type: hit.type,
+            block: hit.block || '',
+            anchor: hit.anchor || hit.snippet || '',
+            query: local.trim(),
+            ...stats,
+          })
+          return
+        }
+
+        const result = hit.sub && hit.parent ? await openSubagent(hit) : await navigateTo(hit)
+        if (result.parentOnly) {
+          // 把子智能体的名字报出来，用户才知道去顶部菜单里点哪一个
+          const subName = hit.title || '子智能体'
+          reportDiag({ stage: 'sub-parent-only', sessionId: hit.sessionId, name: subName })
+          toast(`这条命中在子智能体「${subName}」里，已跳到父会话；用它顶部「N 个子智能体」菜单打开这个子智能体`)
+          return
+        }
         if (!result.ok) {
           console.warn('[dsh-search-plus] 切换会话失败：', result.reason)
           toast(`没能切到那条会话：${result.reason}`)
           return
         }
-        const ready = await waitForSession(hit.sessionId, result.switchedWorkspace ? 5000 : 1600)
+        const waitMs = result.switchedWorkspace ? 5000 : 1600
+        const ready = await waitForSession(hit.sessionId, waitMs, hit.sub && hit.parent ? [hit.parent] : [])
         if (!ready) {
           reportDiag({ stage: 'no-switch', sessionId: hit.sessionId, shown: visibleSessionId() })
           toast('会话没打开，先在左侧切到它所在的工作区再试')
           return
         }
-        reportDiag({ stage: 'switched', sessionId: hit.sessionId })
+        reportDiag({ stage: 'switched', sessionId: hit.sessionId, sub: !!hit.sub, block: hit.block || '' })
         if (hit.type === 'title') {
           // 标题命中没有对应的消息位置：打开会话、停在正文即可，不再做文本定位。
           revealBody()
@@ -1387,10 +2009,13 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
         }
         startLocate({
           sessionId: hit.sessionId,
+          parent: hit.sub ? hit.parent || '' : '',
           seq: hit.seq,
           type: hit.type,
+          block: hit.block || '',
           anchor: hit.anchor || hit.snippet || '',
           query: local.trim(),
+          ...stats,
         })
       }
 
@@ -1477,20 +2102,24 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
             : h('div', { className: 'sss-empty' }, '试试搜一句台词、一个文件名、一个报错'),
         )
 
+      // 界面上真正露出来的行（受「每组 6 条 + 展开」影响），键盘导航只在这上面走
+      const visibleHits = groups.flatMap((group) =>
+        s.expandedGroups[group.id] ? group.items : group.items.slice(0, GROUP_PAGE_SIZE),
+      )
+
       const onKeyDown = (event) => {
         if (event.key === 'Escape') {
           event.preventDefault()
           set({ open: false })
           return
         }
-        if (event.key === 'ArrowDown') {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault()
-          set({ active: Math.min(s.active + 1, s.hits.length - 1) })
-          return
-        }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault()
-          set({ active: Math.max(s.active - 1, 0) })
+          if (!visibleHits.length) return
+          const at = visibleHits.findIndex((item) => item.index === s.active)
+          const step = event.key === 'ArrowDown' ? 1 : -1
+          const next = at < 0 ? visibleHits[0] : visibleHits[Math.min(Math.max(at + step, 0), visibleHits.length - 1)]
+          if (next) set({ active: next.index })
           return
         }
         if (event.key === 'Enter') {
@@ -1581,7 +2210,9 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
                   : s.loading
                     ? '搜索中…'
                     : s.total
-                      ? `${s.total} 条 · ${s.took}ms`
+                      ? s.matched > s.total
+                        ? `${s.total} / 共 ${s.matched} 条 · ${s.took}ms`
+                        : `${s.total} 条 · ${s.took}ms`
                       : '',
               ),
             ),
@@ -1636,6 +2267,19 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
                   ),
                 ),
               ),
+              // 两个维度独立开关：层级（子智能体）× 内容块（思考）
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'sss-toggle',
+                  'aria-pressed': s.subagent,
+                  title: '把子智能体的会话也纳入搜索（默认只搜主对话）',
+                  onClick: () => set({ subagent: !s.subagent }),
+                },
+                h('span', { className: 'sss-dot' }),
+                COPY.subagent,
+              ),
             ),
             h(
               'div',
@@ -1653,13 +2297,29 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
                         h(
                           'div',
                           { className: 'sss-group' },
-                          h('b', { title: group.title || '未命名会话' }, group.title || '未命名会话'),
+                          h(
+                            'b',
+                            {
+                              title: group.sub && group.parentTitle
+                                ? `父会话：${group.parentTitle} / 子智能体：${group.title}`
+                                : group.title || '未命名会话',
+                            },
+                            group.sub && group.parentTitle
+                              ? h(
+                                  React.Fragment,
+                                  null,
+                                  h('span', { className: 'sss-parent' }, group.parentTitle),
+                                  h('span', { className: 'sss-sep' }, ' / '),
+                                  group.title || '子智能体',
+                                )
+                              : group.title || '未命名会话',
+                          ),
                           group.cwd
                             ? h('span', { className: 'sss-ws', title: group.cwd }, wsLabel(group.cwd))
                             : null,
                           h('span', { className: 'sss-count' }, `${group.items.length} 条`),
                         ),
-                        h('div', { className: 'sss-items' }, group.items.map((hit) =>
+                        h('div', { className: 'sss-items' }, (s.expandedGroups[group.id] ? group.items : group.items.slice(0, GROUP_PAGE_SIZE)).map((hit) =>
                           h(
                             'button',
                             {
@@ -1678,20 +2338,60 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
                                 {
                                   className: 'sss-tag',
                                   'data-kind': hit.type,
-                                  'data-mc': hit.type === 'assistant' ? modelFamily(hit.model) : undefined,
                                   title:
                                     hit.type === 'assistant' && hit.model
                                       ? `由 ${hit.model} 回答`
                                       : TYPE_LABEL[hit.type] || hit.type,
                                 },
-                                hit.type === 'assistant' ? modelLabel(hit.model) : TYPE_LABEL[hit.type] || hit.type,
+                                TYPE_LABEL[hit.type] || hit.type,
+                              ),
+                              h(
+                                'span',
+                                { className: 'sss-hit-title', title: hit.title || '未命名会话' },
+                                hit.title || '未命名会话',
                               ),
                               h('span', null, timeLabel(hit.time)),
                               hit.seq ? h('span', null, `第 ${hit.seq} 条消息`) : null,
+                              hit.occurrences > 1
+                                ? h(
+                                    'span',
+                                    { className: 'sss-kind', title: `这条消息里有 ${hit.occurrences} 处命中` },
+                                    `×${hit.occurrences}`,
+                                  )
+                                : null,
+                              hit.sub
+                                ? h(
+                                    'span',
+                                    {
+                                      className: 'sss-kind is-sub',
+                                      title: hit.parentTitle ? `来自子智能体 · 父会话：${hit.parentTitle}` : '来自子智能体',
+                                    },
+                                    '子智能体',
+                                  )
+                                : null,
                             ),
                             h('div', { className: 'sss-snippet' }, highlight(hit.snippet || '', local.trim())),
                           ),
                         )),
+                        group.items.length > GROUP_PAGE_SIZE
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'sss-more',
+                                onClick: () =>
+                                  set({
+                                    expandedGroups: {
+                                      ...s.expandedGroups,
+                                      [group.id]: !s.expandedGroups[group.id],
+                                    },
+                                  }),
+                              },
+                              s.expandedGroups[group.id]
+                                ? COPY.collapse
+                                : `${COPY.more} ${group.items.length - GROUP_PAGE_SIZE} 条`,
+                            )
+                          : null,
                       ),
                     ),
             ),
@@ -1779,7 +2479,14 @@ body[data-ds-dark-theme] .sss-tag[data-kind="assistant"][data-mc="doubao"]{--sss
     function apply(ctx) {
       ctxRef.current = ctx
       ensureStyle()
-      if (typeof document !== 'undefined') {
+      // 全局快捷键监听：插件卸载时要能摘掉，别留下野监听
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => {
+          if (typeof document === 'undefined') return () => {}
+          document.addEventListener('keydown', onKeyDown, true)
+          return () => document.removeEventListener('keydown', onKeyDown, true)
+        }, 'dsh-search-plus: shortcut')
+      } else if (typeof document !== 'undefined') {
         document.addEventListener('keydown', onKeyDown, true)
       }
       ctx.slots.inject(SLOT, () =>

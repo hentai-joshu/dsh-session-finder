@@ -2,7 +2,7 @@ MIT License
 
 Copyright (c) 2026 Changye Pan
 Copyright (c) 2026 zyl33687 (modifications to the locate/highlight behaviour)
-Copyright (c) 2026 maliyang (indexing performance: per-frame yield, streaming parse)
+Copyright (c) 2026 maliyang (indexing performance: per-frame yield while decompressing)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

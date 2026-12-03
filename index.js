@@ -24,23 +24,6 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 
-/**
- * 每解压这么多帧让出一次事件循环。
- *
- * zstd 解压是同步的，单个大会话日志有上千帧、几十 MB，连续解压会把宿主的
- * 事件循环占满：实测 12 个大会话连续解压，同步版 4.7 s 里事件循环一次都没
- * 有机会跑（setInterval 探针 0 次触发），整个界面就是卡住的。
- *
- * 每 2 帧 setImmediate 一次：总耗时只多约 30%，最长阻塞降到 ~120 ms。
- * 换成 libuv 线程池的异步 zstd 反而更差（总耗时 3 倍），因为每帧都要跨线程。
- */
-const FRAMES_PER_YIELD = 2
-
-/** 让出一次事件循环，让宿主的消息、渲染、其它请求有机会跑。 */
-function yieldToLoop() {
-  return new Promise((resolve) => setImmediate(resolve))
-}
-
 const ROUTE = '/api/dsh-search-plus'
 const HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const SESSIONS_ROOT = path.join(HOME, 'sessions')
@@ -49,10 +32,19 @@ const CORPUS_FILE = path.join(CACHE_DIR, 'corpus.bin')
 const DOCS_FILE = path.join(CACHE_DIR, 'docs.jsonl')
 
 /**
- * 索引版本。改抽取规则（比如不再收工具输出）就加一，下次启动自动整库重建。
+ * 索引版本。改抽取规则就加一，下次启动自动整库重建。
  * 1 → 2：只收用户消息与助手正文，不再收 tool/result。
+ * 3 → 4：改成白名单抽取，只收三类内容块（user / reply / reasoning），
+ *        其余来源（time-context、agent-instructions、compact-checkpoint…）一律不进索引；
+ *        同时按会话头标记主会话 / 子智能体两个维度。
+ * 4 → 5：思考（reasoning）移出白名单——它只是模型的内心过程，不是对话内容；
+ *        索引不再保留，语料从 ~87 MB 回落到 ~29 MB。
+ * 5 → 6：子智能体会话的标题改用 `subagent/descriptor` 的 label（它自己的名字），
+ *        不再被 `session/title` 那句"你是…"的模型标题盖住。
+ * 6 → 7：没有 label 的子智能体改用短 id——一次性子代理成百上千，首句标题全一样。
+ * 7 → 8：记录子智能体的 mode（one-shot / continuable），打开子会话时 DSH 要求带上它。
  */
-const INDEX_VERSION = 3
+const INDEX_VERSION = 8
 
 /** DSH 客户端认的会话 id 带 `session-` 前缀，磁盘目录名与索引里存的是裸 uuid。 */
 function canonicalId(id) {
@@ -89,8 +81,25 @@ const STATE_FILE = path.join(CACHE_DIR, 'state.json')
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const CHUNK = 4 * 1024 * 1024
-/** 单个会话最多贡献几条命中（留最新的），避免一个长会话淹掉整个列表。 */
-const PER_SESSION_CAP = 6
+
+/**
+ * 每解压这么多帧让出一次事件循环。
+ *
+ * 同步解压整份日志（本机最大单个 22 MB）会把宿主 UI 钉住两秒多；
+ * 换成异步 zstd 反而更慢（逐帧 Promise / 线程唤醒开销），
+ * 所以仍用 zstdDecompressSync，只在帧与帧之间 setImmediate 让出。
+ */
+const FRAMES_PER_YIELD = 2
+
+/** 让出一次事件循环，让宿主的消息、渲染、其它请求有机会跑。 */
+function yieldToLoop() {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+/**
+ * 搜索侧不做每会话截断：搜到的全给，折叠交给界面（每组默认露 6 条 + 「更多」）。
+ * 这里只保留一个绝对上限，防止极端查询把响应撑爆。
+ */
+const RESULT_HARD_CAP = 500
 
 /** 索引构建状态（进程内）。 */
 const build = {
@@ -169,6 +178,9 @@ async function listSessionLogs() {
 
 /**
  * 解压一个会话日志里的全部 zstd 帧。
+ *
+ * 每 {@link FRAMES_PER_YIELD} 帧让出一次事件循环，避免索引重建时卡住宿主。
+ *
  * @param {Buffer} buf - 原始文件内容。
  * @returns {Promise<string>} 拼接后的 JSONL 文本。
  */
@@ -198,115 +210,100 @@ async function decompressFrames(buf) {
 
 /**
  * 从一段 JSONL 里抽出可检索正文。
+ *
+ * **白名单**：只有两类内容块能进索引
+ *   - `block: 'user'`   user/message 且 source.kind === 'user'（真人打的字）
+ *   - `block: 'reply'`  assistant/message 的 text 块（对外回复）
+ *
+ * 思考（assistant/message 的 reasoning 块）**不收**——它是模型的内心过程，
+ * 不是对话内容，收进来只会让用户搜到自己没看过的东西。
+ *
+ * 其余来源（time-context / agent-instructions / runtime-context / skill-catalog /
+ * agent-message / subagent-settled / model-selection / compact-checkpoint …）全部丢弃，
+ * 未来新增的未知 kind 也默认丢弃——不让它们再混进"我看过的内容"里。
+ *
+ * 同时解析会话头，给会话打上主会话 / 子智能体标记（origin === 'subagent'）。
+ *
  * @param {string} text - 解压后的 JSONL。
  * @param {string} sessionId - 兜底会话 id（目录名）。
- * @returns {{docs: Array<{seq: number, type: string, time: number, text: string, model?: string}>, title?: string, cwd?: string, createdAt?: number}}
+ * @returns {{docs: Array<{seq: number, block: string, type: string, time: number, text: string, model?: string}>, title?: string, cwd?: string, createdAt?: number, origin?: string, parentSession?: string, delegationDepth?: number}}
  */
-function makeExtractor(sessionId) {
+function extractDocs(text, sessionId) {
   const docs = []
   let title
   let cwd
   let createdAt
+  let origin
+  let parentSession
+  let delegationDepth = 0
+  /** 子智能体自己的名字（`subagent/descriptor` 的 label），比"第一条消息"靠谱得多 */
+  let subagentLabel = ''
+  /** 子智能体的模式：one-shot / continuable。打开子会话时 DSH 要求带上它 */
+  let subagentMode = ''
   // 每条请求头里都带 provider/model，记下来贴在它之后产生的助手消息上
   let model = ''
-  const push = (line) => {
-    if (!line) return
+  for (const line of text.split('\n')) {
+    if (!line) continue
     let event
     try {
       event = JSON.parse(line)
     } catch {
-      return
+      continue
     }
     const type = event.type
-    const seq = Number(event.seq) || 0
-    const time = Number(event.time) || 0
     if (type === 'session') {
       const data = event.data || {}
       cwd = event.cwd || data.cwd || cwd
       createdAt = Number(event.createdAt || data.createdAt) || createdAt || 0
-      return
+      origin = typeof event.origin === 'string' ? event.origin : origin
+      parentSession = typeof event.parentSession === 'string' ? event.parentSession : parentSession
+      delegationDepth = Number(event.delegationDepth) || delegationDepth
+      continue
     }
+    const seq = Number(event.seq) || 0
+    const time = Number(event.time) || 0
     if (type === 'request/header') {
       const config = ((event.data || {}).header || {}).config || {}
       if (typeof config.model === 'string' && config.model) model = config.model
-      return
+      continue
     }
     if (type === 'session/title') {
       const value = event.data && event.data.title
       if (typeof value === 'string' && value.trim()) title = value.trim()
-      return
+      continue
+    }
+    if (type === 'subagent/descriptor') {
+      // 子智能体自己的名字与模式，例如「1_文献筛选」派出去的那个调研
+      const data = event.data || {}
+      if (typeof data.label === 'string' && data.label.trim()) subagentLabel = data.label.trim()
+      if (typeof data.mode === 'string' && data.mode.trim()) subagentMode = data.mode.trim()
+      continue
     }
     if (type === 'user/message') {
       const data = event.data || {}
       const source = data.source || {}
-      // skill 目录 / 技能正文属于噪声，不进语料
-      if (source.kind === 'skill-catalog' || source.kind === 'skill') return
+      // 白名单：只有真人输入算 user，其余注入一律不进索引
+      if (source.kind !== 'user') continue
       for (const part of data.content || []) {
         if (part && part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-          docs.push({ seq, type: 'user', time, text: part.text })
+          docs.push({ seq, block: 'user', type: 'user', time, text: part.text })
         }
       }
-      return
+      continue
     }
     if (type === 'assistant/message') {
       const message = (event.data || {}).message || {}
       for (const part of message.content || []) {
-        if (part && part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-          docs.push({ seq, type: 'assistant', time, text: part.text, model })
+        if (!part || typeof part.text !== 'string' || !part.text.trim()) continue
+        // 只收对外回复；reasoning（思考）与 tool-call 一律不进索引
+        if (part.type === 'text') {
+          docs.push({ seq, block: 'reply', type: 'assistant', time, text: part.text, model })
         }
       }
-      return
+      continue
     }
   }
-  return {
-    docs,
-    push,
-    result: () => ({ docs, title, cwd, createdAt, sessionId }),
-  }
-}
-
-function extractDocs(text, sessionId) {
-  const ex = makeExtractor(sessionId)
-  for (const line of text.split('\n')) ex.push(line)
-  return ex.result()
-}
-
-/**
- * 按 zstd 帧流式解析：不拼几百 MB 的大字符串，跨帧的半行用 carry 兜住，
- * 每解压若干帧让出一次事件循环。
- * @param {Buffer} buf - 会话日志原始字节。
- * @param {string} sessionId - 兜底会话 id（目录名）。
- */
-async function extractDocsAsync(buf, sessionId) {
-  const ex = makeExtractor(sessionId)
-  let i = 0
-  let carry = ''
-  let sinceYield = 0
-  for (;;) {
-    const start = buf.indexOf(ZSTD_MAGIC, i)
-    if (start < 0) break
-    const next = buf.indexOf(ZSTD_MAGIC, start + 4)
-    const end = next < 0 ? buf.length : next
-    let chunk = null
-    try {
-      chunk = zlib.zstdDecompressSync(buf.subarray(start, end))
-    } catch {
-      /* 尾部残帧：崩溃残留，跳过 */
-    }
-    if (chunk) {
-      const lines = (carry + chunk.toString('utf8')).split('\n')
-      carry = lines.pop() ?? ''
-      for (const line of lines) ex.push(line)
-    }
-    if (next < 0) break
-    i = next
-    if (++sinceYield >= FRAMES_PER_YIELD) {
-      sinceYield = 0
-      await yieldToLoop()
-    }
-  }
-  if (carry) ex.push(carry)
-  return ex.result()
+  return { docs, title, cwd, createdAt, origin, parentSession, delegationDepth, subagentLabel, subagentMode }
 }
 
 /* ------------------------------------------------------------------ *
@@ -373,28 +370,28 @@ async function refreshIndex(force) {
       build.done += 1
       const prev = state.files[log.rel]
       if (!rebuild && prev && prev.size === log.size && prev.mtimeMs === log.mtimeMs) continue
-      let fileBuf
+      let text = ''
       try {
-        fileBuf = await fsp.readFile(log.abs)
+        text = await decompressFrames(await fsp.readFile(log.abs))
       } catch {
         continue
       }
       const dirName = path.basename(path.dirname(log.abs))
       const sessionId = dirName.replace(/^session-/, '')
-      const { docs, title, cwd, createdAt } = await extractDocsAsync(fileBuf, sessionId)
+      const { docs, title, cwd, createdAt, origin, parentSession, delegationDepth, subagentLabel, subagentMode } = extractDocs(text, sessionId)
       const gen = prev ? prev.gen + 1 : 1
       if (prev) state.staleBytes += prev.bytes || 0
       let fileBytes = 0
       const lines = []
-      const chunks = []
       for (const doc of docs) {
         const buf = Buffer.from(doc.text, 'utf8')
-        chunks.push(buf)
+        await corpus.write(buf)
         lines.push(
           JSON.stringify({
             s: sessionId,
             q: doc.seq,
             t: doc.type,
+            k: doc.block,
             m: doc.time,
             b: bytes + fileBytes,
             l: buf.length,
@@ -405,7 +402,6 @@ async function refreshIndex(force) {
         fileBytes += buf.length
         added += 1
       }
-      if (chunks.length) await corpus.write(Buffer.concat(chunks))
       if (lines.length) await docsOut.write(lines.join('\n') + '\n')
       bytes += fileBytes
       state.files[log.rel] = {
@@ -416,22 +412,45 @@ async function refreshIndex(force) {
         docs: docs.length,
       }
       const session = state.sessions[sessionId] || {}
+      const isSub = origin === 'subagent'
       state.sessions[sessionId] = {
         ...session,
-        title: title || session.title || sessionId,
+        // 子智能体：优先用它自己的 label（subagent/descriptor）。
+        // 没有 label 时**不要**拿第一句话凑——一次性子智能体成百上千，首句往往一模一样
+        // （"你是系统综述的数据提取员。"），全挤成同名分组；DSH 自己也用 uuid 标识它们。
+        title: isSub ? subagentLabel || sessionId.slice(0, 8) : title || session.title || sessionId,
+        label: subagentLabel || session.label || '',
+        subMode: subagentMode || session.subMode || '',
         cwd: cwd || session.cwd || '',
         createdAt: createdAt || session.createdAt || 0,
         path: log.rel,
         gen,
         size: log.size,
+        sub: isSub,
+        parent: parentSession ? bareId(parentSession) : session.parent || '',
+        depth: delegationDepth || session.depth || 0,
       }
-      // 每个会话文件处理完让出一次事件循环：建库期间 UI 不再整段卡住
-      await new Promise((resolve) => setImmediate(resolve))
     }
   } finally {
     await corpus.close()
     await docsOut.close()
   }
+
+  // 清理已删除会话的残留：增量更新时 state 里的旧条目没人管，
+  // 不清理的话会一直搜得到、点进去却打不开（会话目录已经没了）。
+  if (!rebuild) {
+    const liveFiles = new Set(logs.map((log) => log.rel))
+    for (const rel of Object.keys(state.files)) {
+      if (!liveFiles.has(rel)) delete state.files[rel]
+    }
+    const liveSessions = new Set(
+      logs.map((log) => path.basename(path.dirname(log.abs)).replace(/^session-/, '')),
+    )
+    for (const sid of Object.keys(state.sessions)) {
+      if (!liveSessions.has(sid)) delete state.sessions[sid]
+    }
+  }
+
   const registry = await loadRegistry()
   if (registry.known) {
     for (const [sid, meta] of Object.entries(state.sessions)) {
@@ -445,10 +464,6 @@ async function refreshIndex(force) {
   return { rebuilt: rebuild, added }
 }
 
-/** 两次「检查索引是否过期」之间的最小间隔（毫秒）。 */
-const ENSURE_THROTTLE_MS = 1500
-let lastEnsureAt = 0
-
 /**
  * 保证索引可用；没有索引时先同步跑完一次（首次会花十几秒）。
  * @returns {Promise<{ready: boolean, building: boolean}>}
@@ -456,9 +471,6 @@ let lastEnsureAt = 0
 async function ensureIndex() {
   if (build.running) return { ready: false, building: true }
   const st = await loadState()
-  // 每次搜索都去 stat 140 个日志要 ~200ms；同一秒内重复搜索直接复用上次结果
-  if (st.builtAt && Date.now() - lastEnsureAt < ENSURE_THROTTLE_MS) return { ready: true, building: false }
-  lastEnsureAt = Date.now()
   build.running = true
   build.startedAt = Date.now()
   build.error = null
@@ -556,6 +568,20 @@ function workspaceList(st) {
   return [...map.values()].sort((a, b) => b.lastAt - a.lastAt)
 }
 
+/** 一条正文里一共有多少处命中（列表上用来标 ×N）。 */
+function countOccurrences(text, query, ascii) {
+  if (!text || !query) return 0
+  const hay = ascii ? text.toLowerCase() : text
+  const needle = ascii ? query.toLowerCase() : query
+  let count = 0
+  let at = hay.indexOf(needle)
+  while (at >= 0) {
+    count += 1
+    at = hay.indexOf(needle, at + needle.length)
+  }
+  return count
+}
+
 /** 截一段以命中为中心的上下文。 */
 function snippetOf(text, localOffset, queryLength) {
   const before = 45
@@ -605,13 +631,33 @@ async function runSearch(options) {
   if (!query) return { ok: true, total: 0, sessions: 0, hits: [], took: 0 }
   if (!state) await loadState()
   const startedAt = Date.now()
-  const limit = Math.min(Math.max(Number(options.limit) || 40, 1), 120)
+  const limit = Math.min(Math.max(Number(options.limit) || 200, 1), RESULT_HARD_CAP)
   const wantSession = options.sessionId ? bareId(options.sessionId) : undefined
   const since = Number(options.since) || 0
   const until = Number(options.until) || 0
   const cwdFilter = normalizePath(options.cwd || '')
   const inRange = (at) => (!since || at >= since) && (!until || at <= until)
   const inWorkspace = (cwd) => !cwdFilter || normalizePath(cwd) === cwdFilter
+
+  // 两个正交维度：层级（主会话 / 子智能体）× 内容块（user / reply / reasoning）。
+  // 默认只搜主会话的用户消息与助手回复——也就是「我看过的」。
+  const scope = options.scope === 'sub' || options.scope === 'all' ? options.scope : 'main'
+  const blockList = String(options.blocks || 'user,reply')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  const blocks = new Set(blockList.length ? blockList : ['user', 'reply'])
+  const scopeOk = (meta) => {
+    // 明确指定了会话 id（「仅此对话」）时，层级过滤让位：
+    // 你可能正站在一个子智能体会话里，这时它就该被搜。
+    if (wantSession) return true
+    const isSub = meta.sub === true
+    if (scope === 'all') return true
+    if (scope === 'sub') return isSub
+    // 主会话：子会话一律不进，未登记/已归档的也跳过（点不开）
+    return !isSub && meta.openable !== false
+  }
+  const blockOf = (doc) => doc.k || (doc.t === 'user' ? 'user' : 'reply')
 
   // 只搜会话标题：不碰语料，直接把会话表里的标题扫一遍
   if (options.mode === 'title') {
@@ -620,7 +666,7 @@ async function runSearch(options) {
     const rows = []
     for (const [sid, meta] of Object.entries(st.sessions)) {
       if (wantSession && sid !== wantSession) continue
-      if (meta.openable === false) continue
+      if (!scopeOk(meta)) continue
       if (!inWorkspace(meta.cwd)) continue
       if (!inRange(meta.createdAt || 0)) continue
       const title = meta.title || ''
@@ -659,6 +705,8 @@ async function runSearch(options) {
   const handle = await fsp.open(CORPUS_FILE, 'r')
   const total = (await handle.stat()).size
   const perSession = new Map()
+  /** 真实命中总数（未做全局 limit 截断）。 */
+  let matched = 0
   let scannedFrom = 0
   try {
     let carry = Buffer.alloc(0)
@@ -679,20 +727,30 @@ async function runSearch(options) {
           if (doc) {
             lastDocEnd = doc.b + doc.l
             const meta = state.sessions[doc.s] || {}
+            // 文档必须属于该会话**最新一次解析**：会话被删掉后 state 里两边都没了，
+            // 语料里残留的旧字节不该再被搜出来（否则点进去是死链接）。
+            const file = meta.path ? state.files[meta.path] : undefined
             const valid =
-              meta.openable !== false &&
+              !!file &&
+              file.gen === doc.g &&
+              scopeOk(meta) &&
+              blocks.has(blockOf(doc)) &&
               inWorkspace(meta.cwd) &&
-              inRange(doc.m) &&
-              (!state.files[meta.path] || state.files[meta.path].gen === doc.g)
+              inRange(doc.m)
             if (valid && (!wantSession || doc.s === wantSession)) {
+              matched += 1
               const bucket = perSession.get(doc.s) || []
-              if (bucket.length >= PER_SESSION_CAP) bucket.shift()
               bucket.push({
                 sessionId: doc.s,
                 title: meta.title || '',
                 cwd: meta.cwd || '',
                 seq: doc.q,
                 type: doc.t,
+                block: blockOf(doc),
+                sub: meta.sub === true,
+                parent: meta.parent || '',
+                depth: meta.depth || 0,
+                subMode: meta.subMode || '',
                 model: doc.d || '',
                 time: doc.m,
                 offset,
@@ -735,12 +793,14 @@ async function runSearch(options) {
   const untitled = new Set()
   for (const hit of picked) {
     const meta = state.sessions[hit.sessionId] || {}
+    // 子智能体不参与"拿首句当标题"：成百上千个一次性子代理首句都一样，会变成一堆同名分组
+    if (meta.sub === true) continue
     if (looksUntitled(hit.title, hit.sessionId)) untitled.add(hit.sessionId)
   }
   if (untitled.size) {
     const firstUser = new Map()
     for (const doc of docs) {
-      if (doc.t !== 'user' || !untitled.has(doc.s) || firstUser.has(doc.s)) continue
+      if (blockOf(doc) !== 'user' || !untitled.has(doc.s) || firstUser.has(doc.s)) continue
       firstUser.set(doc.s, doc)
     }
     if (firstUser.size) {
@@ -764,9 +824,10 @@ async function runSearch(options) {
     }
   }
 
-  // 补上下文：只读命中附近的一小段，不整个读回 120 MB 语料
+  // 补上下文：只读命中附近的一小段，不整个读回整份语料
   const reader = await fsp.open(CORPUS_FILE, 'r')
   const decoder = new TextDecoder('utf-8', { fatal: false })
+  const WHOLE_DOC_LIMIT = 400 * 1024
   try {
     for (const hit of picked) {
       const doc = docAt(docs, hit.offset)
@@ -783,6 +844,15 @@ async function runSearch(options) {
       const anchor = anchorOf(text, local, query.length, query)
       hit.anchor = anchor.anchor
       hit.rel = anchor.rel
+
+      // 一条消息里可能有多处命中（比如 SJ01 和 SJ02），列表上标 ×N 才不会被当成"搜漏了"
+      if (doc.l <= WHOLE_DOC_LIMIT) {
+        const whole = Buffer.allocUnsafe(doc.l)
+        await reader.read(whole, 0, doc.l, doc.b)
+        hit.occurrences = countOccurrences(decoder.decode(whole), query, ascii)
+      } else {
+        hit.occurrences = countOccurrences(text, query, ascii)
+      }
     }
   } finally {
     await reader.close()
@@ -791,8 +861,19 @@ async function runSearch(options) {
   return {
     ok: true,
     total: picked.length,
+    matched,
     sessions: new Set(hits.map((hit) => hit.sessionId)).size,
-    hits: picked.map((hit) => ({ ...hit, sessionId: canonicalId(hit.sessionId) })),
+    scope,
+    blocks: [...blocks],
+    hits: picked.map((hit) => {
+      const parentMeta = hit.parent ? state.sessions[hit.parent] || {} : {}
+      return {
+        ...hit,
+        sessionId: canonicalId(hit.sessionId),
+        parent: hit.parent ? canonicalId(hit.parent) : '',
+        parentTitle: hit.parent ? parentMeta.title || '' : '',
+      }
+    }),
     took: Date.now() - startedAt,
     corpusBytes: total,
   }
@@ -821,6 +902,7 @@ async function handle(req, res) {
   const route = url.pathname.slice(ROUTE.length) || '/'
   if (route === '/status') {
     const st = await loadState()
+    const sessions = Object.values(st.sessions)
     return sendJson(res, 200, {
       ok: true,
       building: build.running,
@@ -828,7 +910,9 @@ async function handle(req, res) {
       total: build.total,
       error: build.error,
       builtAt: st.builtAt,
-      sessions: Object.keys(st.sessions).length,
+      sessions: sessions.length,
+      mainSessions: sessions.filter((meta) => meta.sub !== true).length,
+      subSessions: sessions.filter((meta) => meta.sub === true).length,
       corpusBytes: st.corpusBytes,
       recent: recentSessions(st, 12),
     })
@@ -854,7 +938,8 @@ async function handle(req, res) {
     return sendJson(res, 202, { ok: true, started: true })
   }
   if (route === '/diag') {
-    // 客户端点击结果时的诊断：先落盘，再由人（或 agent）读文件，不占浏览器控制台
+    // 客户端点击结果时的诊断：先落盘，再由人（或 agent）读文件，不占浏览器控制台。
+    // 上限 512 KB，超了就把旧的挪成 diag.log.1（只留一份），避免长期使用无限膨胀。
     let body = ''
     for await (const chunk of req) {
       body += chunk
@@ -862,23 +947,30 @@ async function handle(req, res) {
     }
     const line = `${new Date().toISOString()}\t${body.replace(/[\r\n]+/g, ' ')}\n`
     await fsp.mkdir(CACHE_DIR, { recursive: true })
-    await fsp.appendFile(path.join(CACHE_DIR, 'diag.log'), line, 'utf8')
+    const diagFile = path.join(CACHE_DIR, 'diag.log')
+    try {
+      const info = await fsp.stat(diagFile)
+      if (info.size > 512 * 1024) await fsp.rename(diagFile, path.join(CACHE_DIR, 'diag.log.1'))
+    } catch {
+      /* 还没有日志文件 */
+    }
+    await fsp.appendFile(diagFile, line, 'utf8')
     return sendJson(res, 200, { ok: true })
   }
   if (route === '/search') {
-    // 过期检查改由后台定时器做：请求路径上不再 stat 一遍所有日志（省 ~200ms/次）
-    const st = await loadState()
-    if (!st.builtAt) {
-      ensureIndex().catch(() => {})
+    const status = await ensureIndex()
+    if (status.building) {
       return sendJson(res, 200, { ok: true, building: true, done: build.done, total: build.total, hits: [] })
     }
-    if (build.error && !st.corpusBytes) {
-      return sendJson(res, 500, { ok: false, error: build.error })
+    if (!status.ready) {
+      return sendJson(res, 500, { ok: false, error: build.error || '索引不可用' })
     }
     const result = await runSearch({
       query: url.searchParams.get('q') || '',
       sessionId: url.searchParams.get('sessionId') || undefined,
       mode: url.searchParams.get('mode') || undefined,
+      scope: url.searchParams.get('scope') || undefined,
+      blocks: url.searchParams.get('blocks') || undefined,
       cwd: url.searchParams.get('cwd') || undefined,
       since: Number(url.searchParams.get('since') || 0),
       until: Number(url.searchParams.get('until') || 0),
@@ -921,8 +1013,4 @@ export function apply(ctx) {
   setTimeout(() => {
     ensureIndex().catch(() => {})
   }, 3000).unref?.()
-  // 之后每 5 秒在后台追平一次：新消息最多晚 5 秒可搜，搜索请求本身始终是热路径
-  setInterval(() => {
-    ensureIndex().catch(() => {})
-  }, 5000).unref?.()
 }
